@@ -1,6 +1,7 @@
-runpod
-whisperx @ git+https://github.com/m-bain/whisperX.git
+runpod~=1.7.9
+whisperx>=3.8.4
 requests
+huggingface_hub[hf_xet]
+transformers
 torch
 torchaudio
-ffmpeg-python

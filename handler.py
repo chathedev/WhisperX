@@ -1,49 +1,45 @@
 """
-RunPod Serverless Handler — WhisperX Forced Alignment
-Takes assembled transcript segments + full audio and returns precise word-level timestamps
-using KBLab/wav2vec2-large-voxrex-swedish.
-Optimized for FlashBoot: alignment model loaded at module level.
+RunPod Serverless — WhisperX Forced Alignment
+Alignment model loaded at module level for FlashBoot cold-start snapshot.
 """
-
 import os
 import time
-import requests
-import torch
-import whisperx
 import runpod
+from runpod.serverless.utils import download_files_from_urls, rp_cleanup
+import whisperx
 
-# ── Alignment model loading (module level for FlashBoot snapshot) ────────────
-print(f"[{time.strftime('%H:%M:%S')}] Loading WhisperX alignment model (wav2vec2-large-voxrex-swedish)...")
+# ── Load alignment model at module level (FlashBoot snapshots this state) ────
+_t = time.time()
+print("[BOOT] Loading WhisperX alignment model (wav2vec2-large-voxrex-swedish)...")
 model_a, metadata = whisperx.load_align_model(
     language_code="sv",
     device="cuda",
     model_name="KBLab/wav2vec2-large-voxrex-swedish",
     model_dir="/models",
 )
-print(f"[{time.strftime('%H:%M:%S')}] Worker ready - WhisperX alignment model loaded")
+print(f"[BOOT] Alignment model loaded in {time.time() - _t:.1f}s — worker ready")
 
 
 def handler(job):
+    t0 = time.time()
     job_input = job["input"]
     audio_url = job_input["audio_url"]
     segments = job_input["segments"]
-    tmp_path = f"/tmp/align_{int(time.time())}.wav"
 
     try:
-        # Download full audio
-        print(f"[{time.strftime('%H:%M:%S')}] Downloading audio: {audio_url}")
-        resp = requests.get(audio_url, timeout=300)
-        resp.raise_for_status()
-        with open(tmp_path, "wb") as f:
-            f.write(resp.content)
-        print(f"[{time.strftime('%H:%M:%S')}] Downloaded ({len(resp.content)} bytes)")
+        # Download full audio via RunPod's optimized downloader
+        t1 = time.time()
+        local_paths = download_files_from_urls(job["id"], [audio_url])
+        audio_path = local_paths[0]
+        print(f"[align] Downloaded in {time.time() - t1:.2f}s")
 
-        # Load audio for WhisperX
-        print(f"[{time.strftime('%H:%M:%S')}] Loading audio waveform...")
-        audio = whisperx.load_audio(tmp_path)
+        # Load audio waveform
+        t2 = time.time()
+        audio = whisperx.load_audio(audio_path)
+        print(f"[align] Audio loaded in {time.time() - t2:.2f}s ({len(segments)} segments to align)")
 
         # Run forced alignment
-        print(f"[{time.strftime('%H:%M:%S')}] Aligning {len(segments)} segments...")
+        t3 = time.time()
         result = whisperx.align(
             segments,
             model_a,
@@ -52,8 +48,9 @@ def handler(job):
             device="cuda",
             return_char_alignments=False,
         )
+        print(f"[align] Aligned in {time.time() - t3:.2f}s")
 
-        # Extract aligned segments and words
+        # Build response
         aligned_segments = []
         all_words = []
 
@@ -76,7 +73,7 @@ def handler(job):
                 "words": seg_words,
             })
 
-        print(f"[{time.strftime('%H:%M:%S')}] Alignment complete — {len(aligned_segments)} segments, {len(all_words)} words")
+        print(f"[align] Done — {len(aligned_segments)} segs, {len(all_words)} words, total {time.time() - t0:.2f}s")
 
         return {
             "segments": aligned_segments,
@@ -84,12 +81,11 @@ def handler(job):
         }
 
     except Exception as e:
-        print(f"[{time.strftime('%H:%M:%S')}] ERROR — {e}")
+        print(f"[align] ERROR: {e}")
         return {"error": str(e)}
 
     finally:
-        if os.path.exists(tmp_path):
-            os.remove(tmp_path)
+        rp_cleanup.clean(["input_objects"])
 
 
 runpod.serverless.start({"handler": handler})

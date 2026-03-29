@@ -1,46 +1,37 @@
 # WhisperX Forced Alignment — RunPod Serverless Worker
 
-Runs forced alignment on full meeting audio using [WhisperX](https://github.com/m-bain/whisperX) with [KBLab/wav2vec2-large-voxrex-swedish](https://huggingface.co/KBLab/wav2vec2-large-voxrex-swedish). Takes the assembled raw transcript from all 19 transcription chunks and returns precise word-level timestamps with confidence scores.
+Runs forced alignment on full meeting audio using [WhisperX](https://github.com/m-bain/whisperX) + [KBLab/wav2vec2-large-voxrex-swedish](https://huggingface.co/KBLab/wav2vec2-large-voxrex-swedish). Takes assembled raw transcript from all 19 transcription chunks, returns precise word-level timestamps with confidence scores.
 
-This worker fires **after** all 19 transcription chunks have returned and been assembled by the TIVLY server.
+**FlashBoot optimized**: Alignment model loaded at module level, pre-cached in Docker image at build time.
 
-## Deploy on RunPod (Deploy from GitHub)
+## Pipeline
 
-1. Go to **RunPod Console → Serverless → New Endpoint**
-2. Select **Deploy from GitHub**
-3. Connect this repo: `https://github.com/chathedev/WhisperX`
-4. RunPod will detect `runpod.toml` and build automatically — no Dockerfile needed
+```
+Audio → Split 19 chunks → 19x kbgpu workers (parallel) → TIVLY assembles → 1x WhisperX (this) → Word timestamps
+```
 
-### Enable FlashBoot
+This worker fires **after** all 19 transcription chunks return and are assembled by the TIVLY server.
 
-1. After creating the endpoint, go to **Endpoint Settings**
-2. Toggle **FlashBoot** ON
-3. The alignment model loads at module level so FlashBoot snapshots the loaded state — subsequent cold starts skip model loading entirely
+## Deploy on RunPod
 
-### Environment Variables
+1. **Serverless → New Endpoint → Deploy from GitHub**
+2. Connect repo: `chathedev/WhisperX`, branch: `main`
+3. Dockerfile path: `Dockerfile` (auto-detected)
+4. GPU: **RTX 4090**
+5. Max Workers: **5** (one per concurrent meeting)
+6. **Enable FlashBoot** in Endpoint Settings after creation
 
-Set in `runpod.toml` — verify they appear in your endpoint config:
+### How FlashBoot works here
 
-| Variable | Value |
-|---|---|
-| `HF_HOME` | `/models` |
-| `TRANSFORMERS_CACHE` | `/models` |
-| `HF_DATASETS_CACHE` | `/models` |
-
-### GPU & Scaling
-
-- **GPU**: RTX 4090 recommended
-- **Max Workers**: 5 (one per concurrent meeting — alignment runs once per meeting, not in parallel)
-- **Idle Timeout**: 5s recommended (FlashBoot makes cold starts cheap)
+The wav2vec2 alignment model is baked into the Docker image at build time (`builder/fetch_model.py`). At runtime, `handler.py` loads it at module level. FlashBoot snapshots this state — subsequent cold starts skip all downloads and model loading.
 
 ## API
 
-### Input
-
+**Input:**
 ```json
 {
   "input": {
-    "audio_url": "https://example.com/full_meeting.wav",
+    "audio_url": "https://storage.example.com/full_meeting.wav",
     "segments": [
       { "text": "Hej och välkommen till mötet", "start": 0.0, "end": 2.5 },
       { "text": "Vi ska gå igenom punkterna", "start": 2.8, "end": 5.1 }
@@ -49,92 +40,52 @@ Set in `runpod.toml` — verify they appear in your endpoint config:
 }
 ```
 
-The `segments` array is the assembled output from all 19 transcription workers, sorted by time.
-
-### Output
-
+**Output:**
 ```json
 {
-  "segments": [
-    {
-      "text": "Hej och välkommen till mötet",
-      "start": 0.0,
-      "end": 2.5,
-      "words": [
-        { "word": "Hej", "start": 0.0, "end": 0.25, "score": 0.98 },
-        { "word": "och", "start": 0.3, "end": 0.45, "score": 0.95 }
-      ]
-    }
-  ],
+  "segments": [{
+    "text": "Hej och välkommen till mötet",
+    "start": 0.0,
+    "end": 2.5,
+    "words": [
+      { "word": "Hej", "start": 0.0, "end": 0.25, "score": 0.98 },
+      { "word": "och", "start": 0.3, "end": 0.45, "score": 0.95 }
+    ]
+  }],
   "words": [
-    { "word": "Hej", "start": 0.0, "end": 0.25, "score": 0.98 },
-    { "word": "och", "start": 0.3, "end": 0.45, "score": 0.95 }
+    { "word": "Hej", "start": 0.0, "end": 0.25, "score": 0.98 }
   ]
 }
 ```
 
-## Example: Call After Transcription Assembly (Node.js)
+## Example (Node.js)
 
 ```javascript
 const RUNPOD_API_KEY = process.env.RUNPOD_API_KEY;
-const ALIGNMENT_ENDPOINT_ID = "your-alignment-endpoint-id";
+const ENDPOINT_ID = "your-alignment-endpoint-id";
 
 async function alignTranscript(fullAudioUrl, assembledSegments) {
-  const response = await fetch(
-    `https://api.runpod.ai/v2/${ALIGNMENT_ENDPOINT_ID}/runsync`,
-    {
-      method: "POST",
-      headers: {
-        "Authorization": `Bearer ${RUNPOD_API_KEY}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        input: {
-          audio_url: fullAudioUrl,
-          segments: assembledSegments,
-        },
-      }),
-    }
-  );
-
-  return response.json();
+  const resp = await fetch(`https://api.runpod.ai/v2/${ENDPOINT_ID}/runsync`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${RUNPOD_API_KEY}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      input: { audio_url: fullAudioUrl, segments: assembledSegments },
+    }),
+  });
+  return resp.json();
 }
-
-// Usage: after all 19 transcription chunks return
-const allChunkResults = await transcribeAllChunks(chunkUrls);
-const assembledSegments = allChunkResults
-  .sort((a, b) => a.chunk_index - b.chunk_index)
-  .flatMap((chunk) => chunk.segments);
-
-const aligned = await alignTranscript(fullAudioUrl, assembledSegments);
-console.log("Aligned words:", aligned.output.words.length);
 ```
 
-## Pipeline Flow
+## Repo structure
 
 ```
-Audio File
-    ↓
-Split into 19 chunks
-    ↓
-19x kbgpu workers (parallel transcription)  ← chathedev/kbgpu
-    ↓
-TIVLY server assembles chunks in order
-    ↓
-1x WhisperX worker (forced alignment)       ← this repo
-    ↓
-Word-level timestamps with confidence scores
+├── Dockerfile              # CUDA 12.3 + cuDNN 9, installs deps, pre-caches model
+├── builder/fetch_model.py  # Downloads wav2vec2 at build time
+├── handler.py              # RunPod handler, alignment model at module level
+├── requirements.txt        # Pinned deps
+├── runpod.toml             # RunPod project config
+└── test_input.json         # Local testing
 ```
-
-## FlashBoot Details
-
-The alignment model is loaded at **module level** (outside the handler function):
-
-```python
-model_a, metadata = whisperx.load_align_model(
-    language_code="sv", device="cuda",
-    model_name="KBLab/wav2vec2-large-voxrex-swedish", model_dir="/models"
-)
-```
-
-When FlashBoot is enabled, RunPod snapshots the worker state after the first boot. On subsequent requests, the snapshot is restored — the model is already in memory, zero loading time.
