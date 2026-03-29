@@ -1,0 +1,6 @@
+runpod
+whisperx @ git+https://github.com/m-bain/whisperX.git
+requests
+torch
+torchaudio
+ffmpeg-python

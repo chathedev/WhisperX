@@ -1,0 +1,8 @@
+{
+  "input": {
+    "audio_url": "https://www2.cs.uic.edu/~i101/SoundFiles/BabyElephantWalk60.wav",
+    "segments": [
+      { "text": "test segment", "start": 0.0, "end": 2.0 }
+    ]
+  }
+}
